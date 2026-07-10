@@ -18,8 +18,10 @@ import argparse
 import asyncio
 import io
 import logging
+import math
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
@@ -45,7 +47,14 @@ log = logging.getLogger("icelandic-asr")
 
 TURBO_MODEL_ID = "openai/whisper-large-v3-turbo"
 LANG_DETECT_SECONDS = 10
-DEFAULT_MAX_UPLOAD_MB = 200
+# Matches OpenAI's audio transcription endpoint (25 MB). A byte cap,
+# not a duration cap - see the "Concurrency and overload behavior"
+# section in the README.
+DEFAULT_MAX_UPLOAD_MB = 25
+# Smoothing factor for the moving average of per-request service time
+# that feeds the Retry-After estimate. Higher = adapts faster but
+# noisier; lower = smoother but laggier.
+EMA_ALPHA = 0.2
 
 IS_MODELS = {
     "wav2vec2": {
@@ -190,6 +199,12 @@ class Worker:
     is_model: object = None
     is_processor: object = None  # wav2vec2 only
     vad: OmniVAD | None = None  # for wav2vec2 chunking
+    # Dedicated single thread per worker: CTranslate2 (faster-whisper)
+    # keeps CUDA state per OS thread and corrupts it ("CUDA failed with
+    # error invalid argument") when the same model is invoked from
+    # changing threads under load. Pinning each model to one thread
+    # keeps that state stable.
+    executor: ThreadPoolExecutor | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -208,6 +223,20 @@ class ServerState:
     ready: bool = False
     shared_turbo: object = None
     shared_turbo_lock: asyncio.Lock | None = None
+    # Admission control: cap how many transcription requests may be
+    # in flight at once (being processed + waiting for a worker). The
+    # event loop is single-threaded, so a plain counter is race-free
+    # (no await between the check and the increment). Excess requests
+    # get a fast 503 + Retry-After instead of piling decoded audio in
+    # RAM behind the 3-worker pool.
+    max_inflight: int = 0
+    inflight: int = 0
+    # Moving average of how long a worker is actually busy per request.
+    # Seeded at 1s and updated after every transcription; used to give
+    # an honest Retry-After estimate on the 503 overload path. Updated
+    # only from the event loop (no await between read and write), so no
+    # lock is needed.
+    ema_service_seconds: float = 1.0
 
 
 state = ServerState()
@@ -434,6 +463,9 @@ def _load_turbo(device):
 def _load_worker(device, is_backend, load_turbo=True):
     """Load a full worker on *device*."""
     worker = Worker(device=device, is_backend=is_backend)
+    worker.executor = ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix=f"asr-{device}"
+    )
 
     if load_turbo:
         worker.turbo = _load_turbo(device)
@@ -501,6 +533,12 @@ async def lifespan(app: FastAPI):
         state.workers.append(worker)
         state.pool.put_nowait(worker)
 
+    # Auto-size admission limit if not set explicitly: allow a modest
+    # queue in front of each worker to absorb bursts without letting
+    # RAM grow unbounded.
+    if state.max_inflight <= 0:
+        state.max_inflight = len(state.workers) * 8
+
     turbo_info = (
         f"shared on {state.turbo_device}"
         if shared_turbo_mode
@@ -510,11 +548,15 @@ async def lifespan(app: FastAPI):
     log.info(
         f"ASR ready — turbo: {turbo_info}, "
         f"Icelandic: {is_info}, "
-        f"workers: {[w.device for w in state.workers]}"
+        f"workers: {[w.device for w in state.workers]}, "
+        f"max in-flight: {state.max_inflight}"
     )
     state.ready = True
     yield
     state.ready = False
+    for worker in state.workers:
+        if worker.executor is not None:
+            worker.executor.shutdown(wait=True)
 
 
 app = FastAPI(title="Icelandic ASR Service", lifespan=lifespan)
@@ -527,6 +569,35 @@ app = FastAPI(title="Icelandic ASR Service", lifespan=lifespan)
 
 @app.post("/v1/audio/transcriptions")
 async def transcriptions(request: Request):
+    # Admission control (before touching the upload body): if too many
+    # requests are already in flight, shed load fast with 503 +
+    # Retry-After rather than reading/decoding yet another audio into
+    # RAM to queue it behind the workers.
+    if state.inflight >= state.max_inflight:
+        # Estimate time-to-drain: requests ahead per worker x observed
+        # per-request service time. Uses the measured moving average
+        # instead of a fixed guess, so Retry-After stays honest as the
+        # workload (model, audio length) changes.
+        per_worker = state.inflight / max(1, len(state.workers))
+        retry = max(1, math.ceil(per_worker * state.ema_service_seconds))
+        log.warning(
+            f"overloaded: {state.inflight}/{state.max_inflight} "
+            f"in-flight - rejecting with 503, Retry-After={retry}s "
+            f"(avg {state.ema_service_seconds:.2f}s/req)"
+        )
+        return JSONResponse(
+            status_code=503,
+            content={"error": "Server overloaded, please retry later"},
+            headers={"Retry-After": str(retry)},
+        )
+    state.inflight += 1
+    try:
+        return await _handle_transcription(request)
+    finally:
+        state.inflight -= 1
+
+
+async def _handle_transcription(request: Request):
     req_id = uuid.uuid4().hex[:8]
     form = await request.form()
     file = form.get("file")
@@ -567,32 +638,44 @@ async def transcriptions(request: Request):
         f"[{req_id}] upload={upload_mb:.1f}MB" f" lang={language or 'auto'}"
     )
 
-    buf = io.BytesIO(audio_content)
-    try:
-        data, sr = sf.read(buf, dtype="float32")
-        waveform = torch.from_numpy(data)
-        if waveform.dim() == 2:
-            # (samples, channels) → (channels, samples)
-            waveform = waveform.T
-    except Exception as e:
-        log.warning(f"[{req_id}] decode failed: {e}")
-        raise HTTPException(400, f"Could not decode audio file: {e}")
-
-    # Grab a worker (round-robin)
+    # Grab a worker (round-robin) before decoding, so the float32
+    # expansion of the audio only ever exists for as many requests as
+    # there are workers - not for every queued request.
     worker = await state.pool.get()
     try:
-        loop = asyncio.get_event_loop()
-        text = await loop.run_in_executor(
-            None,
-            _transcribe,
-            worker,
-            waveform,
-            sr,
-            language,
-        )
-    except Exception:
-        log.exception(f"[{req_id}] transcription failed")
-        raise HTTPException(500, "Transcription failed")
+        buf = io.BytesIO(audio_content)
+        try:
+            data, sr = sf.read(buf, dtype="float32")
+            waveform = torch.from_numpy(data)
+            if waveform.dim() == 2:
+                # (samples, channels) → (channels, samples)
+                waveform = waveform.T
+        except Exception as e:
+            log.warning(f"[{req_id}] decode failed: {e}")
+            raise HTTPException(400, f"Could not decode audio file: {e}")
+
+        try:
+            loop = asyncio.get_event_loop()
+            t_exec = time.perf_counter()
+            text = await loop.run_in_executor(
+                worker.executor,
+                _transcribe,
+                worker,
+                waveform,
+                sr,
+                language,
+            )
+            # Feed the observed worker-busy time into the moving
+            # average used for the Retry-After estimate.
+            held = time.perf_counter() - t_exec
+            state.ema_service_seconds = (
+                1 - EMA_ALPHA
+            ) * state.ema_service_seconds + EMA_ALPHA * held
+        except HTTPException:
+            raise
+        except Exception:
+            log.exception(f"[{req_id}] transcription failed")
+            raise HTTPException(500, "Transcription failed")
     finally:
         state.pool.put_nowait(worker)
 
@@ -618,6 +701,9 @@ async def server_status():
         "is_backend": state.is_backend,
         "workers": len(state.workers),
         "available": (state.pool.qsize() if state.pool else 0),
+        "inflight": state.inflight,
+        "max_inflight": state.max_inflight,
+        "avg_service_seconds": round(state.ema_service_seconds, 3),
     }
 
 
@@ -687,6 +773,28 @@ def main():
             "Default: turbo on every GPU."
         ),
     )
+    p.add_argument(
+        "--max-inflight",
+        type=int,
+        default=0,
+        help=(
+            "Max transcription requests admitted at once "
+            "(processing + queued). Excess requests get an "
+            "immediate 503 + Retry-After. "
+            "0 = auto (8 per worker)."
+        ),
+    )
+    p.add_argument(
+        "--limit-concurrency",
+        type=int,
+        default=None,
+        help=(
+            "Hard ASGI-level cap on concurrent connections "
+            "(uvicorn). Beyond this, uvicorn returns a bare "
+            "503 - coarse backstop against connection floods. "
+            "Default: off."
+        ),
+    )
     args = p.parse_args()
 
     log_fmt = "%(asctime)s %(name)s %(levelname)s %(message)s"
@@ -713,13 +821,20 @@ def main():
     state.is_backend = IS_MODELS[args.is_model]["backend"]
     state.turbo_device = args.turbo_device
     state.max_upload_bytes = args.max_upload_mb * 1024 * 1024
+    state.max_inflight = args.max_inflight
 
     log.info(
         f"Devices: {state.devices}, "
         f"IS backend: {state.is_backend}, "
         f"turbo: {'shared:' + state.turbo_device if state.turbo_device else 'per-worker'}"  # noqa: E501
     )
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    uvicorn.run(
+        app,
+        host=args.host,
+        port=args.port,
+        log_level="info",
+        limit_concurrency=args.limit_concurrency,
+    )
 
 
 if __name__ == "__main__":
